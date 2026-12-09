@@ -99,9 +99,9 @@ jobs:
               echo "Tag ${TAG} already exists on origin" >&2
               exit 1
             fi
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
             if [[ -n "$(git status --porcelain Cargo.toml Cargo.lock web/package.json)" ]]; then
-              git config user.name "github-actions[bot]"
-              git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
               git add Cargo.toml Cargo.lock web/package.json
               git commit -m "Release ${TAG}"
               git push origin HEAD:main
