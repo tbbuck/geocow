@@ -1,0 +1,331 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v[0-9]+.[0-9]+.[0-9]+*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version (e.g. 0.1.0, v0.1.0) or relative bump (patch, minor, major)"
+        required: true
+        type: string
+
+permissions: {}
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  verify-rust:
+    name: Verify Rust
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install PROJ
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libproj-dev pkg-config
+      - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets --all-features --locked -- -D warnings
+      - run: cargo test --all-features --locked
+      - run: cargo build --no-default-features --locked
+
+  verify-web:
+    name: Verify Web
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+      - run: corepack enable
+        working-directory: web
+      - run: yarn install --immutable
+        working-directory: web
+      - run: yarn test
+        working-directory: web
+      - run: yarn build
+        working-directory: web
+      - run: node --test packaging/packaging.test.ts
+
+  prepare:
+    name: Prepare release
+    needs: [verify-rust, verify-web]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    outputs:
+      tag: ${{ steps.prep.outputs.tag }}
+      version: ${{ steps.prep.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+      - name: Prepare release version and tag
+        id: prep
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          GITHUB_REF: ${{ github.ref }}
+          GITHUB_REF_NAME: ${{ github.ref_name }}
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          if [[ "${EVENT_NAME}" == "workflow_dispatch" ]]; then
+            if [[ "${GITHUB_REF}" != "refs/heads/main" ]]; then
+              echo "Run workflow_dispatch release from refs/heads/main (got ${GITHUB_REF})" >&2
+              exit 1
+            fi
+            VERSION=$(node packaging/bump-version.ts "${INPUT_VERSION}")
+            TAG="v${VERSION}"
+            if git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null; then
+              echo "Tag ${TAG} already exists locally" >&2
+              exit 1
+            fi
+            if git ls-remote --exit-code --tags origin "refs/tags/${TAG}" >/dev/null 2>&1; then
+              echo "Tag ${TAG} already exists on origin" >&2
+              exit 1
+            fi
+            if [[ -n "$(git status --porcelain Cargo.toml Cargo.lock web/package.json)" ]]; then
+              git config user.name "github-actions[bot]"
+              git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+              git add Cargo.toml Cargo.lock web/package.json
+              git commit -m "Release ${TAG}"
+              git push origin HEAD:main
+            fi
+            git tag -a "${TAG}" -m "Release ${TAG}"
+            git push origin "refs/tags/${TAG}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+            VERSION=$(node packaging/bump-version.ts --check "${TAG}")
+          fi
+          echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
+          echo "version=${VERSION}" >> "${GITHUB_OUTPUT}"
+
+  build-web:
+    name: Build web bundle
+    needs: [prepare]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    outputs:
+      web_sha256: ${{ steps.bundle.outputs.web_sha256 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.prepare.outputs.tag }}
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+      - run: corepack enable
+        working-directory: web
+      - run: yarn install --immutable
+        working-directory: web
+      - run: yarn build
+        working-directory: web
+      - name: Package web bundle
+        id: bundle
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          set -euo pipefail
+          ARCHIVE="geocow-web-${TAG}.tar.gz"
+          rm -rf dist-stage
+          mkdir -p "dist-stage/geocow-web-${TAG}"
+          cp -R web/dist/. "dist-stage/geocow-web-${TAG}/"
+          tar -czf "${ARCHIVE}" -C dist-stage "geocow-web-${TAG}"
+          WEB_SHA256=$(sha256sum "${ARCHIVE}" | awk '{print $1}')
+          echo "web_sha256=${WEB_SHA256}" >> "${GITHUB_OUTPUT}"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: web-bundle
+          path: geocow-web-${{ needs.prepare.outputs.tag }}.tar.gz
+
+  create-release:
+    name: Create GitHub release
+    needs: [prepare, build-web]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    outputs:
+      source_sha256: ${{ steps.release.outputs.source_sha256 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.prepare.outputs.tag }}
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: web-bundle
+          path: dist
+      - name: Create release and render unbottled formula
+        id: release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          WEB_SHA256: ${{ needs.build-web.outputs.web_sha256 }}
+        run: |
+          set -euo pipefail
+          ARCHIVE="dist/geocow-web-${TAG}.tar.gz"
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" "${ARCHIVE}" --clobber
+          else
+            gh release create "${TAG}" "${ARCHIVE}" --title "geocow ${TAG}" --generate-notes
+          fi
+          curl -fsSL --retry 3 \
+            "https://github.com/${GITHUB_REPOSITORY}/archive/refs/tags/${TAG}.tar.gz" \
+            -o source.tar.gz
+          SOURCE_SHA256=$(sha256sum source.tar.gz | awk '{print $1}')
+          node packaging/homebrew/render-formula.ts \
+            --repo "${GITHUB_REPOSITORY}" \
+            --version "${VERSION}" \
+            --source-sha256 "${SOURCE_SHA256}" \
+            --web-sha256 "${WEB_SHA256}" \
+            --output formula/geocow.rb
+          echo "source_sha256=${SOURCE_SHA256}" >> "${GITHUB_OUTPUT}"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: homebrew-formula-unbottled
+          path: formula/geocow.rb
+
+  bottle:
+    name: Build bottle (${{ matrix.name }})
+    needs: [prepare, create-release]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-26
+            name: macos-26
+          - os: macos-15
+            name: macos-15
+          - os: ubuntu-latest
+            name: linux
+            container:
+              image: ghcr.io/homebrew/brew:main
+              options: --privileged
+    runs-on: ${{ matrix.os }}
+    container: ${{ fromJSON(toJSON(matrix.container)) }}
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: homebrew-formula-unbottled
+          path: formula
+      - uses: Homebrew/actions/setup-homebrew@b4c226ae32acab42c7c2c0745ad224a1e9958022 # 2026.11.30.1
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build and test bottle
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          TAP_DIR="$(brew --repository)/Library/Taps/geocow/homebrew-release"
+          rm -rf "${TAP_DIR}"
+          mkdir -p "${TAP_DIR}/Formula"
+          cp formula/geocow.rb "${TAP_DIR}/Formula/geocow.rb"
+          (
+            cd "${TAP_DIR}"
+            git init -b main
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add Formula/geocow.rb
+            git commit -m "geocow ${VERSION}"
+          )
+          brew install --build-bottle --verbose geocow/release/geocow
+          brew test --verbose geocow/release/geocow
+          mkdir -p bottles
+          (
+            cd bottles
+            brew bottle --json --no-rebuild \
+              --root-url="https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}" \
+              geocow/release/geocow
+          )
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: bottle-${{ matrix.name }}
+          path: bottles/*.bottle.*
+
+  publish-bottles:
+    name: Publish bottles and tap
+    needs: [prepare, build-web, create-release, bottle]
+    runs-on: ubuntu-24.04
+    environment: Release
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.prepare.outputs.tag }}
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: bottle-*
+          merge-multiple: true
+          path: bottles
+      - name: Prepare bottle upload and render bottled formula
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          SOURCE_SHA256: ${{ needs.create-release.outputs.source_sha256 }}
+          WEB_SHA256: ${{ needs.build-web.outputs.web_sha256 }}
+        run: |
+          set -euo pipefail
+          node packaging/homebrew/render-formula.ts \
+            --repo "${GITHUB_REPOSITORY}" \
+            --version "${VERSION}" \
+            --source-sha256 "${SOURCE_SHA256}" \
+            --web-sha256 "${WEB_SHA256}" \
+            --bottles-dir bottles \
+            --prepare-upload upload \
+            --output upload/geocow.rb
+      - name: Upload bottles and formula to GitHub release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          set -euo pipefail
+          gh release upload "${TAG}" upload/* --clobber
+      - name: Checkout Homebrew tap
+        if: vars.HOMEBREW_TAP_REPO != ''
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ vars.HOMEBREW_TAP_REPO }}
+          path: tap
+          token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+      - name: Update Homebrew tap formula
+        if: vars.HOMEBREW_TAP_REPO != ''
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          mkdir -p tap/Formula
+          cp upload/geocow.rb tap/Formula/geocow.rb
+          cd tap
+          if [[ -n "$(git status --porcelain Formula/geocow.rb)" ]]; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add Formula/geocow.rb
+            git commit -m "geocow ${VERSION}"
+            git push
+          fi

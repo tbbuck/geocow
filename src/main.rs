@@ -31,9 +31,10 @@ enum Commands {
         /// Address to listen on
         #[arg(long, env = "GEOCOW_BIND", default_value = "127.0.0.1:8787")]
         bind: std::net::SocketAddr,
-        /// Directory holding the built frontend
-        #[arg(long, env = "GEOCOW_WEB_DIR", default_value = "web/dist")]
-        web_dir: std::path::PathBuf,
+        /// Directory holding the built frontend (default: ./web/dist, then
+        /// ../share/geocow/web relative to the executable)
+        #[arg(long, env = "GEOCOW_WEB_DIR")]
+        web_dir: Option<std::ffi::OsString>,
         /// Largest share payload accepted, in bytes (gzipped); empty means the
         /// default. Up to 10 are held in memory at once, so this also bounds
         /// the store's footprint
@@ -79,7 +80,9 @@ fn main() -> Result<()> {
         eprintln!("It ships in the repo at OSTN15_NTv2/OSTN15_NTv2_OSGBtoETRS.gsb.\n");
         eprintln!("To fix this:");
         eprintln!("  1. Run geocow from the repo root, so ./OSTN15_NTv2/ is found; or");
-        eprintln!("  2. Put OSTN15_NTv2/OSTN15_NTv2_OSGBtoETRS.gsb next to the binary; or");
+        eprintln!(
+            "  2. Put OSTN15_NTv2/OSTN15_NTv2_OSGBtoETRS.gsb next to the binary or in ../share/geocow/OSTN15_NTv2/; or"
+        );
         eprintln!("  3. Set GEOCOW_GRID_DIR to the directory containing the .gsb file");
         eprintln!("If the file is missing, obtain OSTN15 NTv2 from Ordnance Survey.");
         std::process::exit(2);
@@ -126,6 +129,12 @@ fn main() -> Result<()> {
                 None => geocow::share::ShareStore::temporary(max_share_bytes)
                     .context("cannot create a temporary share directory")?,
             };
+            let web_dir = geocow::web::resolve_web_dir(
+                web_dir
+                    .filter(|d| !d.is_empty())
+                    .map(std::path::PathBuf::from)
+                    .as_deref(),
+            );
             tokio::runtime::Runtime::new()
                 .context("failed to start the async runtime")?
                 .block_on(geocow::web::serve(bind, web_dir, store))

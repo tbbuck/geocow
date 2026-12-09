@@ -397,6 +397,46 @@ pub fn api_router_with(
 /// that's where `TraceLayer::new_for_http` logs each request and its status.
 pub const DEFAULT_LOG_FILTER: &str = "geocow=info,tower_http=debug";
 
+/// Resolve the directory holding the built frontend.
+///
+/// Order: explicit `--web-dir` / `GEOCOW_WEB_DIR` (ignoring empty strings),
+/// `./web/dist` when `index.html` is present, `../share/geocow/web` relative
+/// to the executable (following symlinks) when `index.html` is present,
+/// otherwise `web/dist` (so development runs stay API-only with a log note).
+pub fn resolve_web_dir(explicit: Option<&std::path::Path>) -> PathBuf {
+    let cwd = std::env::current_dir().ok();
+    let exe = std::env::current_exe().ok();
+    resolve_web_dir_from(explicit, cwd.as_deref(), exe.as_deref())
+}
+
+fn resolve_web_dir_from(
+    explicit: Option<&std::path::Path>,
+    cwd: Option<&std::path::Path>,
+    exe: Option<&std::path::Path>,
+) -> PathBuf {
+    if let Some(dir) = explicit.filter(|d| !d.as_os_str().is_empty()) {
+        return dir.to_path_buf();
+    }
+
+    if let Some(cwd) = cwd {
+        let local = cwd.join("web").join("dist");
+        if local.join("index.html").is_file() {
+            return local;
+        }
+    }
+
+    if let Some(exe) = exe {
+        for share in crate::crs::exe_share_dirs(exe) {
+            let web = share.join("web");
+            if web.join("index.html").is_file() {
+                return web;
+            }
+        }
+    }
+
+    PathBuf::from("web/dist")
+}
+
 /// Serve the API and the built frontend in `web_dir` on `addr` until Ctrl-C
 /// or SIGTERM, keeping shares in `store`. Other settings come from the
 /// environment (see [`MapConfig`] and [`crate::ingest::IngestConfig`]). The
@@ -462,7 +502,8 @@ pub async fn serve(
     };
 
     let listener = tokio::net::TcpListener::bind(addr).await?;
-    tracing::info!("geocow listening on http://{addr} (serving {web_dir:?})");
+    let local_addr = listener.local_addr()?;
+    tracing::info!("geocow listening on http://{local_addr} (serving {web_dir:?})");
 
     axum::serve(listener, app)
         .with_graceful_shutdown(shutdown)
@@ -494,5 +535,96 @@ mod tests {
         with_default_filter(|| {
             assert!(tracing::enabled!(target: "tower_http::trace::on_response", Level::DEBUG))
         });
+    }
+
+    // ---------------------------------------------------------------
+    // Web directory resolution
+    // ---------------------------------------------------------------
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(name: &str) -> Self {
+            let dir =
+                std::env::temp_dir().join(format!("geocow-web-test-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir.canonicalize().unwrap())
+        }
+
+        fn path(&self) -> &std::path::Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn place_index(dir: &std::path::Path) -> PathBuf {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(dir.join("index.html"), b"<!doctype html>").unwrap();
+        dir.to_path_buf()
+    }
+
+    #[test]
+    fn resolve_web_dir_honors_explicit_path_even_when_missing() {
+        let tmp = TempDir::new("explicit");
+        let missing = tmp.path().join("does-not-exist");
+        let resolved = resolve_web_dir_from(Some(&missing), Some(tmp.path()), None);
+        assert_eq!(resolved, missing);
+    }
+
+    #[test]
+    fn resolve_web_dir_treats_empty_explicit_as_unset() {
+        let tmp = TempDir::new("empty_explicit");
+        let cwd_web = place_index(&tmp.path().join("web/dist"));
+        let resolved = resolve_web_dir_from(Some(std::path::Path::new("")), Some(tmp.path()), None);
+        assert_eq!(resolved, cwd_web);
+    }
+
+    #[test]
+    fn resolve_web_dir_prefers_cwd_web_dist_when_index_present() {
+        let tmp = TempDir::new("cwd_over_share");
+        let cwd_web = place_index(&tmp.path().join("web/dist"));
+        let exe = tmp.path().join("prefix/bin/geocow");
+        std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        std::fs::write(&exe, b"").unwrap();
+        place_index(&tmp.path().join("prefix/share/geocow/web"));
+
+        let resolved = resolve_web_dir_from(None, Some(tmp.path()), Some(&exe));
+        assert_eq!(resolved, cwd_web);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn resolve_web_dir_falls_back_to_share_web_through_symlink() {
+        let tmp = TempDir::new("symlink_share");
+        let cellar_bin = tmp.path().join("Cellar/geocow/0.1.0/bin");
+        std::fs::create_dir_all(&cellar_bin).unwrap();
+        let cellar_exe = cellar_bin.join("geocow");
+        std::fs::write(&cellar_exe, b"").unwrap();
+        let share_web = place_index(&tmp.path().join("Cellar/geocow/0.1.0/share/geocow/web"));
+
+        let opt_bin = tmp.path().join("opt/bin");
+        std::fs::create_dir_all(&opt_bin).unwrap();
+        let opt_exe = opt_bin.join("geocow");
+        std::os::unix::fs::symlink(&cellar_exe, &opt_exe).unwrap();
+
+        let resolved = resolve_web_dir_from(None, Some(tmp.path()), Some(&opt_exe));
+        assert_eq!(resolved, share_web);
+    }
+
+    #[test]
+    fn resolve_web_dir_defaults_to_web_dist_when_nowhere() {
+        let tmp = TempDir::new("default");
+        let exe = tmp.path().join("prefix/bin/geocow");
+        std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        std::fs::write(&exe, b"").unwrap();
+
+        let resolved = resolve_web_dir_from(None, Some(tmp.path()), Some(&exe));
+        assert_eq!(resolved, PathBuf::from("web/dist"));
     }
 }

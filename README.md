@@ -267,9 +267,9 @@ flags (see `geocow <command> --help`).
 
 | Variable | Default | Used by |
 |---|---|---|
-| `GEOCOW_GRID_DIR` | `./OSTN15_NTv2`, then `OSTN15_NTv2/` beside the executable | everything |
+| `GEOCOW_GRID_DIR` | `./OSTN15_NTv2`, `OSTN15_NTv2/` beside the executable, then `../share/geocow/OSTN15_NTv2` (and `../share/geocow`) | everything |
 | `GEOCOW_BIND` | `127.0.0.1:8787` | `serve` |
-| `GEOCOW_WEB_DIR` | `web/dist` | `serve` |
+| `GEOCOW_WEB_DIR` | `./web/dist`, then `../share/geocow/web` relative to the executable | `serve` |
 | `GEOCOW_MAPTILER_KEY` | unset → keyless [OpenFreeMap](https://openfreemap.org) styles, no satellite | `serve` |
 | `GEOCOW_AERIAL_TILE_URL` | unset → no aerial overlay. An XYZ template, e.g. `https://tiles.example.com/{z}/{x}/{y}.jpg` | `serve` |
 | `GEOCOW_AERIAL_ATTRIBUTION` | unset | `serve` |

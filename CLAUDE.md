@@ -34,7 +34,7 @@ The `OSTN15_NTv2/` directory contains the Ordnance Survey OSTN15 NTv2 grid shift
 - `OSTN15_TestInput_ETRStoOSGB.txt` / `OSTN15_TestOutput_ETRStoOSGB.txt` — 40 OS-published reference points (TP01-TP40) for ETRS89 -> OSGB36 validation
 - `OSTN15_TestInput_OSGBtoETRS.txt` / `OSTN15_TestOutput_OSGBtoETRS.txt` — same 40 points for OSGB36 -> ETRS89 validation
 
-**Loading:** geocow builds explicit PROJ pipelines with `+grids=<absolute path>` rather than relying on PROJ's search path, so `PROJ_DATA`/`PROJ_LIB` are irrelevant. The grid directory is found via `GEOCOW_GRID_DIR`, then `./OSTN15_NTv2`, then `OSTN15_NTv2/` next to the executable (`crs::find_grid_dir`).
+**Loading:** geocow builds explicit PROJ pipelines with `+grids=<absolute path>` rather than relying on PROJ's search path, so `PROJ_DATA`/`PROJ_LIB` are irrelevant. The grid directory is found via `GEOCOW_GRID_DIR`, then `./OSTN15_NTv2`, then `OSTN15_NTv2/` next to the executable, then `../share/geocow/OSTN15_NTv2/` (and `../share/geocow/`) relative to the executable following symlinks (`crs::find_grid_dir`).
 
 **Startup validation:** Must transform at least one OS reference point (e.g. TP01: ETRS89 49.9223, -6.2998 -> OSGB36 E 91492.146, N 11318.804) and assert the result is within tolerance (1mm). This proves the grid file is present, readable, and correct. All 40 test points are used in the test suite, at 10mm / 1e-7 deg — NTv2 interpolates in geographic space where OS interpolates in projected space, a ~8mm difference; still far tighter than a Helmert fallback's metres.
 
@@ -68,6 +68,8 @@ src/
 tests/           integration tests (CLI + HTTP API)
 web/             Vite + Lit + Tailwind frontend (its own yarn project)
 OSTN15_NTv2/     OS grid (OSGBtoETRS.gsb committed) + 40-point test data + LICENCE.md
+packaging/       Release version bump and Homebrew formula rendering scripts + tests
+docs/            Screenshots and release instructions (`docs/releasing.md`)
 deploy/          generic reverse-proxy example and self-hosting notes
 ```
 
@@ -138,5 +140,6 @@ Not yet pulled in — add them when the work actually lands, not before:
 ## CI
 
 `.github/workflows/ci.yml`: `cargo fmt --check`, clippy with `-D warnings`,
-`cargo test --all-features`, a `--no-default-features` build, and the web
-build + vitest. Keep all of them green; run them locally before committing.
+`cargo test --all-features`, a `--no-default-features` build, the web
+build + vitest, and `node --test packaging/packaging.test.ts`. Keep all
+of them green; run them locally before committing.

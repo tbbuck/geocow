@@ -332,3 +332,165 @@ fn transform_invalid_wkt_error() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(!stderr.is_empty(), "should have error message on stderr");
 }
+
+// ---------------------------------------------------------------
+// Installed (Homebrew Cellar + symlink) layout
+// ---------------------------------------------------------------
+
+#[cfg(unix)]
+mod installed_layout {
+    use super::*;
+    use std::path::{Path, PathBuf};
+
+    struct LayoutTempDir(PathBuf);
+
+    impl LayoutTempDir {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir()
+                .join(format!("geocow-cli-layout-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir.canonicalize().unwrap())
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for LayoutTempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn stage_cellar_layout(root: &Path) -> (PathBuf, PathBuf, PathBuf) {
+        let cellar = root.join("Cellar/geocow/0.1.0");
+        let cellar_bin = cellar.join("bin/geocow");
+        std::fs::create_dir_all(cellar_bin.parent().unwrap()).unwrap();
+        std::fs::copy(env!("CARGO_BIN_EXE_geocow"), &cellar_bin).unwrap();
+
+        let grid_src =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("OSTN15_NTv2/OSTN15_NTv2_OSGBtoETRS.gsb");
+        let grid_dst = cellar.join("share/geocow/OSTN15_NTv2/OSTN15_NTv2_OSGBtoETRS.gsb");
+        std::fs::create_dir_all(grid_dst.parent().unwrap()).unwrap();
+        std::fs::copy(grid_src, grid_dst).unwrap();
+
+        let opt_bin = root.join("opt/bin/geocow");
+        std::fs::create_dir_all(opt_bin.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&cellar_bin, &opt_bin).unwrap();
+
+        let empty_cwd = root.join("empty-cwd");
+        std::fs::create_dir_all(&empty_cwd).unwrap();
+
+        (opt_bin, cellar.join("share/geocow"), empty_cwd)
+    }
+
+    #[test]
+    fn installed_layout_finds_grid_in_share_through_symlink() {
+        let tmp = LayoutTempDir::new("grid");
+        let (opt_bin, _share, empty_cwd) = stage_cellar_layout(tmp.path());
+
+        let mut child = Command::new(&opt_bin)
+            .args(["transform", "--to", "27700"])
+            .current_dir(&empty_cwd)
+            .env_remove("GEOCOW_GRID_DIR")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("failed to spawn symlinked geocow");
+
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(b"POINT(-1.5 52.4)\n")
+            .unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(
+            output.status.success(),
+            "expected exit 0, got {:?}; stderr:\n{}",
+            output.status.code(),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            stdout.contains("POINT(434115."),
+            "expected OSGB36 point, got: {stdout}"
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "serve")]
+    fn installed_layout_serve_finds_web_dir_in_share_through_symlink() {
+        use std::io::{BufRead, BufReader, Read};
+        use std::net::TcpStream;
+
+        let tmp = LayoutTempDir::new("serve");
+        let (opt_bin, share, empty_cwd) = stage_cellar_layout(tmp.path());
+
+        let web_dir = share.join("web");
+        std::fs::create_dir_all(&web_dir).unwrap();
+        std::fs::write(
+            web_dir.join("index.html"),
+            "<!doctype html><title>geocow test</title>",
+        )
+        .unwrap();
+
+        struct ChildGuard(Option<std::process::Child>);
+        impl Drop for ChildGuard {
+            fn drop(&mut self) {
+                if let Some(mut c) = self.0.take() {
+                    let _ = c.kill();
+                    let _ = c.wait();
+                }
+            }
+        }
+
+        let mut child = ChildGuard(Some(
+            Command::new(&opt_bin)
+                .args(["serve", "--bind", "127.0.0.1:0"])
+                .current_dir(&empty_cwd)
+                .env_remove("GEOCOW_GRID_DIR")
+                // Also verify blank GEOCOW_WEB_DIR falls back to share/geocow/web.
+                .env("GEOCOW_WEB_DIR", "")
+                .env("RUST_LOG", "geocow=info")
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("failed to spawn symlinked geocow serve"),
+        ));
+
+        let stdout = BufReader::new(child.0.as_mut().unwrap().stdout.take().unwrap());
+        let addr = stdout.lines().map_while(Result::ok).find_map(|line| {
+            let (_, rest) = line.split_once("http://")?;
+            rest.split_whitespace().next().map(str::to_string)
+        });
+
+        let body = addr.as_deref().map(|a| {
+            let mut stream = TcpStream::connect(a).expect("connect to geocow serve");
+            stream
+                .write_all(b"GET / HTTP/1.0\r\nHost: localhost\r\n\r\n")
+                .unwrap();
+            let mut resp = String::new();
+            stream.read_to_string(&mut resp).unwrap();
+            resp
+        });
+
+        let mut proc = child.0.take().unwrap();
+        let _ = proc.kill();
+        let output = proc.wait_with_output().unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+
+        assert!(
+            addr.is_some(),
+            "server should report listening address; stderr:\n{stderr}"
+        );
+        let body = body.unwrap();
+        assert!(
+            body.contains("<title>geocow test</title>"),
+            "expected served index.html from share/geocow/web, got:\n{body}"
+        );
+    }
+}

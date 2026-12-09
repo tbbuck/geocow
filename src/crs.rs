@@ -28,30 +28,83 @@ const TOLERANCE_M: f64 = 0.001;
 /// don't make this grid optional.
 const GRID: &str = "OSTN15_NTv2_OSGBtoETRS.gsb";
 
+/// Candidate `../share/geocow` directories relative to an executable path,
+/// resolving symlinks first so Homebrew Cellar installs find `pkgshare`.
+pub(crate) fn exe_share_dirs(exe: &Path) -> Vec<PathBuf> {
+    let mut exe_paths = Vec::new();
+    if let Ok(canon) = exe.canonicalize() {
+        exe_paths.push(canon);
+    }
+    if !exe_paths.iter().any(|p| p == exe) {
+        exe_paths.push(exe.to_path_buf());
+    }
+
+    let mut dirs = Vec::new();
+    for path in exe_paths {
+        if let Some(prefix) = path.parent().and_then(|bin_dir| bin_dir.parent()) {
+            let share = prefix.join("share").join("geocow");
+            if !dirs.contains(&share) {
+                dirs.push(share);
+            }
+        }
+    }
+    dirs
+}
+
 /// Locate the directory containing the OSTN15 NTv2 .gsb grid files.
 ///
-/// Search order: `GEOCOW_GRID_DIR` env var, `OSTN15_NTv2/` relative to CWD,
-/// `OSTN15_NTv2/` relative to the executable.
+/// Search order: `GEOCOW_GRID_DIR` env var, `./OSTN15_NTv2/`,
+/// `OSTN15_NTv2/` beside the executable, then `../share/geocow/OSTN15_NTv2/`
+/// (and `../share/geocow/`) relative to the executable (following symlinks).
 pub fn find_grid_dir() -> Result<PathBuf, GeocowError> {
-    if let Ok(dir) = std::env::var("GEOCOW_GRID_DIR") {
-        let path = PathBuf::from(&dir);
-        if has_grid_files(&path) {
-            return Ok(path);
+    let env_dir = std::env::var_os("GEOCOW_GRID_DIR");
+    let cwd = std::env::current_dir().ok();
+    let exe = std::env::current_exe().ok();
+    find_grid_dir_from(
+        env_dir.as_deref().map(Path::new),
+        cwd.as_deref(),
+        exe.as_deref(),
+    )
+}
+
+fn find_grid_dir_from(
+    env_dir: Option<&Path>,
+    cwd: Option<&Path>,
+    exe: Option<&Path>,
+) -> Result<PathBuf, GeocowError> {
+    if let Some(dir) = env_dir.filter(|d| !d.as_os_str().is_empty()) {
+        if has_grid_files(dir) {
+            return Ok(dir.to_path_buf());
         }
     }
 
-    if let Ok(cwd) = std::env::current_dir() {
+    if let Some(cwd) = cwd {
         let path = cwd.join("OSTN15_NTv2");
         if has_grid_files(&path) {
             return Ok(path);
         }
     }
 
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(parent) = exe.parent() {
-            let path = parent.join("OSTN15_NTv2");
-            if has_grid_files(&path) {
-                return Ok(path);
+    if let Some(exe) = exe {
+        let mut exe_paths = vec![exe.to_path_buf()];
+        if let Ok(canon) = exe.canonicalize() {
+            if canon != exe {
+                exe_paths.push(canon);
+            }
+        }
+        for path in &exe_paths {
+            if let Some(parent) = path.parent() {
+                let beside = parent.join("OSTN15_NTv2");
+                if has_grid_files(&beside) {
+                    return Ok(beside);
+                }
+            }
+        }
+        for share in exe_share_dirs(exe) {
+            for candidate in [share.join("OSTN15_NTv2"), share] {
+                if has_grid_files(&candidate) {
+                    return Ok(candidate);
+                }
             }
         }
     }
@@ -59,7 +112,7 @@ pub fn find_grid_dir() -> Result<PathBuf, GeocowError> {
     Err(GeocowError::GridNotFound(
         "OSTN15 NTv2 grid shift file not found. \
          Place OSTN15_NTv2_OSGBtoETRS.gsb \
-         in the OSTN15_NTv2/ directory or set GEOCOW_GRID_DIR."
+         in OSTN15_NTv2/, ../share/geocow/OSTN15_NTv2/, or set GEOCOW_GRID_DIR."
             .to_string(),
     ))
 }
@@ -583,5 +636,131 @@ mod tests {
         assert!(matches!(err, GeocowError::UnsupportedCrs(_)), "got: {msg}");
         assert!(msg.contains("4326"), "should name the CRS: {msg}");
         assert!(msg.contains("?from=4258"), "should say what to do: {msg}");
+    }
+
+    // ---------------------------------------------------------------
+    // Grid directory discovery
+    // ---------------------------------------------------------------
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(name: &str) -> Self {
+            let dir =
+                std::env::temp_dir().join(format!("geocow-crs-test-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir.canonicalize().unwrap())
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn place_grid(dir: &Path) -> PathBuf {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(dir.join(GRID), b"").unwrap();
+        dir.to_path_buf()
+    }
+
+    #[test]
+    fn find_grid_dir_prefers_env_over_cwd_and_exe() {
+        let tmp = TempDir::new("prefers_env");
+        let env_dir = place_grid(&tmp.path().join("env"));
+        let cwd = tmp.path().join("cwd");
+        place_grid(&cwd.join("OSTN15_NTv2"));
+        let exe = tmp.path().join("prefix/bin/geocow");
+        std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        std::fs::write(&exe, b"").unwrap();
+        place_grid(&tmp.path().join("prefix/bin/OSTN15_NTv2"));
+
+        let found = find_grid_dir_from(Some(&env_dir), Some(&cwd), Some(&exe)).unwrap();
+        assert_eq!(found, env_dir);
+    }
+
+    #[test]
+    fn find_grid_dir_falls_back_to_cwd_then_beside_exe() {
+        let tmp = TempDir::new("cwd_then_exe");
+        let cwd = tmp.path().join("cwd");
+        let cwd_grid = place_grid(&cwd.join("OSTN15_NTv2"));
+        let exe = tmp.path().join("prefix/bin/geocow");
+        std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        std::fs::write(&exe, b"").unwrap();
+        let exe_grid = place_grid(&tmp.path().join("prefix/bin/OSTN15_NTv2"));
+
+        // CWD wins over beside-exe when env is empty/unset.
+        let found = find_grid_dir_from(Some(Path::new("")), Some(&cwd), Some(&exe)).unwrap();
+        assert_eq!(found, cwd_grid);
+
+        // Removing CWD grid falls back to beside-exe.
+        std::fs::remove_dir_all(&cwd_grid).unwrap();
+        let found = find_grid_dir_from(None, Some(&cwd), Some(&exe)).unwrap();
+        assert_eq!(found, exe_grid);
+    }
+
+    #[test]
+    fn find_grid_dir_checks_share_ostn15_relative_to_exe() {
+        let tmp = TempDir::new("share_ostn15");
+        let prefix = tmp.path().join("prefix");
+        let exe = prefix.join("bin/geocow");
+        std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        std::fs::write(&exe, b"").unwrap();
+        let share_grid = place_grid(&prefix.join("share/geocow/OSTN15_NTv2"));
+
+        let found = find_grid_dir_from(None, Some(tmp.path()), Some(&exe)).unwrap();
+        assert_eq!(found, share_grid);
+    }
+
+    #[test]
+    fn find_grid_dir_checks_flat_share_dir_relative_to_exe() {
+        let tmp = TempDir::new("share_flat");
+        let prefix = tmp.path().join("prefix");
+        let exe = prefix.join("bin/geocow");
+        std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        std::fs::write(&exe, b"").unwrap();
+        let share_flat = place_grid(&prefix.join("share/geocow"));
+
+        let found = find_grid_dir_from(None, Some(tmp.path()), Some(&exe)).unwrap();
+        assert_eq!(found, share_flat);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn find_grid_dir_follows_symlinked_exe_to_cellar_share() {
+        let tmp = TempDir::new("symlink_cellar");
+        let cellar_bin = tmp.path().join("Cellar/geocow/0.1.0/bin");
+        std::fs::create_dir_all(&cellar_bin).unwrap();
+        let cellar_exe = cellar_bin.join("geocow");
+        std::fs::write(&cellar_exe, b"").unwrap();
+        let cellar_grid = place_grid(
+            &tmp.path()
+                .join("Cellar/geocow/0.1.0/share/geocow/OSTN15_NTv2"),
+        );
+
+        let opt_bin = tmp.path().join("opt/bin");
+        std::fs::create_dir_all(&opt_bin).unwrap();
+        let opt_exe = opt_bin.join("geocow");
+        std::os::unix::fs::symlink(&cellar_exe, &opt_exe).unwrap();
+
+        let found = find_grid_dir_from(None, Some(tmp.path()), Some(&opt_exe)).unwrap();
+        assert_eq!(found, cellar_grid.canonicalize().unwrap());
+    }
+
+    #[test]
+    fn find_grid_dir_errors_when_missing_everywhere() {
+        let tmp = TempDir::new("missing");
+        let exe = tmp.path().join("prefix/bin/geocow");
+        std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        std::fs::write(&exe, b"").unwrap();
+
+        let err = find_grid_dir_from(None, Some(tmp.path()), Some(&exe)).unwrap_err();
+        assert!(matches!(err, GeocowError::GridNotFound(_)));
     }
 }
